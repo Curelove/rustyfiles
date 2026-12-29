@@ -1,0 +1,52 @@
+name: Sync Upstream Release & Rebuild Custom Patch
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "Upstream tag to merge (leave empty for latest release tag)"
+        required: false
+        default: ""
+  schedule:
+    # Weekly check every Monday 04:00 UTC (12:00 Beijing)
+    - cron: "0 4 * * 1"
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: curelove-custom
+          fetch-depth: 0
+
+      - name: Merge latest upstream release tag into curelove-custom
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.upstream_ref }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream https://github.com/gelenmedya/rustyfiles.git || git remote set-url upstream https://github.com/gelenmedya/rustyfiles.git
+          git fetch upstream --tags
+
+          if [ -n "$INPUT_REF" ]; then
+            TARGET_TAG="$INPUT_REF"
+          else
+            TARGET_TAG=$(gh api repos/gelenmedya/rustyfiles/releases/latest --jq '.tag_name')
+          fi
+          echo "Target upstream tag: $TARGET_TAG"
+
+          if git merge-base --is-ancestor "refs/tags/$TARGET_TAG" HEAD 2>/dev/null; then
+            echo "curelove-custom already contains $TARGET_TAG — up to date."
+            exit 0
+          fi
+
+          git merge --no-edit "refs/tags/$TARGET_TAG" -m "chore: merge upstream $TARGET_TAG into curelove-custom"
+          git push origin curelove-custom
+          gh workflow run custom-build.yml --repo "${{ github.repository }}" --ref curelove-custom

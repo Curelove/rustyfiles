@@ -1,0 +1,98 @@
+name: Custom Build (Curelove Patch)
+
+on:
+  push:
+    branches: ["curelove-custom"]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional custom release tag (leave empty to use v<Cargo.toml version>)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-x64:
+    name: Build & Publish Patched x64
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read Cargo workspace version
+        id: ver
+        shell: pwsh
+        run: |
+          $line = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $line) { throw "Cannot parse version from Cargo.toml" }
+          $v = $line.Matches[0].Groups[1].Value
+          $tag = if ('${{ inputs.release_tag }}'.Trim()) { '${{ inputs.release_tag }}'.Trim() } else { "v$v" }
+          "version=$v" | Out-File -Append $env:GITHUB_OUTPUT
+          "tag=$tag" | Out-File -Append $env:GITHUB_OUTPUT
+          Write-Host "Building version=$v tag=$tag"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cargo build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: curelove-release-x64
+
+      - name: Unit test patched rf-win (PPPoE broadband & multi-profile Edge pins)
+        run: cargo test --locked -p rf-win
+
+      - name: Release build (x64)
+        run: cargo build --release --locked -p rf-app -p rf-dialog -p rf-shellguard -p rf-elevate -p rf-launcher
+
+      - name: Stage binaries & hotpatch zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory publish, launcher, dist-out -Force | Out-Null
+          $a = "target/release"
+          Copy-Item "$a/rustyfiles.exe", "$a/directlook.exe", "$a/rustyfiles-shellguard.exe", "$a/rustyfiles-elevated.exe", "$a/rustyfiles_dialog.dll", LICENSE publish/
+          Copy-Item "$a/rustyfiles-launcher.exe" launcher/
+          Compress-Archive -Path publish/* -DestinationPath "dist-out/rustyfiles-curelove-x64-hotpatch.zip" -Force
+          $hash = (Get-FileHash "publish/rustyfiles.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  rustyfiles.exe" | Set-Content -Path "dist-out/SHA256SUMS.txt" -Encoding ASCII
+          $zipHash = (Get-FileHash "dist-out/rustyfiles-curelove-x64-hotpatch.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$zipHash  rustyfiles-curelove-x64-hotpatch.zip" | Add-Content -Path "dist-out/SHA256SUMS.txt" -Encoding ASCII
+
+      - name: Pack Velopack self-update release (x64)
+        shell: pwsh
+        run: |
+          dotnet tool install -g vpk --version 1.2.161
+          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
+          vpk pack -u rustyfiles -v ${{ steps.ver.outputs.version }} -p publish -e rustyfiles.exe --packTitle rustyfiles --packAuthors "Özer Güzel (Curelove custom patch)" -i crates/rf-app/assets/rustyfiles.ico -s crates/rf-app/assets/splash.gif --splashProgressColor "#ff6a1a" --signParallel 1 --signTemplate "powershell -NoProfile -ExecutionPolicy Bypass -File ${{ github.workspace }}/scripts/vpk-sign.ps1 ${{ github.workspace }}/launcher/rustyfiles-launcher.exe {{file}}"
+
+      - name: Publish GitHub Release on Curelove/rustyfiles
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = '${{ steps.ver.outputs.tag }}'
+          $ver = '${{ steps.ver.outputs.version }}'
+          $notes = @(
+            "Curelove 定制补丁版 RustyFiles $tag（基于上游 $ver）：",
+            "1. 修复 PPPoE 宽带拨号（IANA 23）在程序坞右下角被误判为 Wi-Fi 图标的问题，稳定显示有线/宽带图标；",
+            "2. 修复 Edge / Chrome 多配置固定图标因共享 exe 互相抢占窗口导致自定义黄标变蓝标的问题；",
+            "3. 内置更新源指向 Curelove/rustyfiles，防止官方更新覆盖定制补丁，支持应用内原生检测与一键升级。"
+          ) -join "`n"
+          $assets = @(
+            "dist-out/rustyfiles-curelove-x64-hotpatch.zip",
+            "dist-out/SHA256SUMS.txt"
+          )
+          $vpkFiles = Get-ChildItem Releases -File | ForEach-Object { $_.FullName }
+          $allAssets = $assets + $vpkFiles
+          gh release view $tag --repo ${{ github.repository }} 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @allAssets --repo ${{ github.repository }} --clobber
+            gh release edit $tag --repo ${{ github.repository }} --notes $notes --latest
+          } else {
+            gh release create $tag @allAssets --repo ${{ github.repository }} --title "rustyfiles $ver (Curelove Patch)" --notes $notes --latest
+          }
