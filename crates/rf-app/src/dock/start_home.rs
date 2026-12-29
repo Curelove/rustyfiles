@@ -330,6 +330,34 @@ impl StartView {
         Some(self.pin_tile(i, &app, pal, theme, cx))
     }
 
+    /// Transitions the pinned grid to page `to` with a smooth vertical spring slide when animations are enabled.
+    pub(super) fn turn_grid_page(&mut self, to: usize, cx: &mut Context<Self>) {
+        let to = page::clamp_page(to, self.layout.pages);
+        if to == self.grid_page {
+            return;
+        }
+        let from = self.grid_page;
+        self.grid_page = to;
+        self.spot = page::spot_after_turn(self.spot);
+        self.grid_turn = crate::settings::animations().then(|| (from, to, Instant::now()));
+        cx.notify();
+    }
+
+    /// Builds the static rows of tiles for one page of the pinned grid.
+    fn render_grid_page(&mut self, page_ix: usize, per_page: usize, pins: usize, pal: Palette, theme: ThemePalette, cx: &mut Context<Self>) -> Div {
+        let shown: Vec<usize> = page::page_range(page_ix, per_page, pins).collect();
+        let mut sheet = v_flex().w_full();
+        for row in shown.chunks(self.dims.cols) {
+            let mut line = h_flex().h(px(page::TILE_H)).flex_shrink_0();
+            for &i in row {
+                let Some(tile) = self.grid_tile(i, pal, theme, cx) else { continue };
+                line = line.child(tile);
+            }
+            sheet = sheet.child(line);
+        }
+        sheet
+    }
+
     fn recent_searches(&self, height: f32, pal: Palette, cx: &Context<Self>) -> impl IntoElement {
         let text = pal.text().hsla();
         let secondary = pal.text_secondary().hsla();
@@ -423,10 +451,12 @@ impl StartView {
             self.spot = None;
         }
 
-        // ---- the pinned grid: one page of it, rows of six tiles
+        // ---- the pinned grid: one page of it, rows of tiles (with smooth vertical spring slide on page turn)
+        const PAGE_TURN_MS: f32 = 260.0;
+        let grid_h = layout.rows as f32 * page::TILE_H;
         let range = page::page_range(self.grid_page, layout.per_page, pins);
         let shown: Vec<usize> = range.collect();
-        let mut grid = v_flex().id("pins").relative().w_full().flex_shrink_0().h(px(layout.rows as f32 * page::TILE_H)).on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+        let mut grid = v_flex().id("pins").relative().w_full().flex_shrink_0().h(px(grid_h)).on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
             // (no page is turned under a tile that is held: its slots are those of the page it was picked up from)
             if this.layout.pages < 2 || !this.live() || this.drag_active() {
                 return;
@@ -435,12 +465,7 @@ impl StartView {
             let turn = this.wheel.feed(dy, crate::dock::backdrop::now_ms());
             if turn != 0 {
                 let to = page::turned(this.grid_page, this.layout.pages, turn);
-                if to != this.grid_page {
-                    this.grid_page = to;
-                    // (a cursor on a pin of the page that left would start an app that is not on the screen)
-                    this.spot = page::spot_after_turn(this.spot);
-                    cx.notify();
-                }
+                this.turn_grid_page(to, cx);
             }
         }));
         if pins == 0 && !self.overview {
@@ -449,6 +474,7 @@ impl StartView {
         // where the pointer is on the grid is known from its bounds of the last frame (a drag judges the slots by them)
         grid = grid.child(self.grid_probe());
         if let Some(held) = self.held_pin() {
+            self.grid_turn = None;
             // A tile is held for a drag: the others stand at their own places, which slide when the held tile is carried over the grid
             // (the held tile itself is drawn by the panel, following the pointer), and the cell it would land in is marked quietly.
             let now = crate::dock::backdrop::now_ms();
@@ -470,13 +496,33 @@ impl StartView {
                 grid = grid.child(tile.absolute().left(px(col * self.dims.cell)).top(px(row * page::TILE_H)));
             }
         } else {
-            for row in shown.chunks(self.dims.cols) {
-                let mut line = h_flex().h(px(page::TILE_H)).flex_shrink_0();
-                for &i in row {
-                    let Some(tile) = self.grid_tile(i, pal, theme, cx) else { continue };
-                    line = line.child(tile);
+            let active_turn = self.grid_turn.and_then(|(from, to, started)| {
+                let t = (started.elapsed().as_secs_f32() * 1000.0 / PAGE_TURN_MS).clamp(0.0, 1.0);
+                if from != to && to == self.grid_page && from < layout.pages && t < 1.0 {
+                    Some((from, to, t))
+                } else {
+                    None
                 }
-                grid = grid.child(line);
+            });
+            if let Some((from, to, t)) = active_turn {
+                window.request_animation_frame();
+                let e = rf_win::dock::spring::curve(t);
+                let dir = if to > from { 1.0_f32 } else { -1.0_f32 };
+                let out_sheet = self.render_grid_page(from, layout.per_page, pins, pal, theme, cx);
+                let in_sheet = self.render_grid_page(to, layout.per_page, pins, pal, theme, cx);
+                grid = grid.child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .h(px(grid_h))
+                        .overflow_hidden()
+                        .child(out_sheet.absolute().left_0().top(px(-dir * e * grid_h)).opacity((1.0 - e * 0.85).clamp(0.0, 1.0)))
+                        .child(in_sheet.absolute().left_0().top(px(dir * (1.0 - e) * grid_h)).opacity((0.2 + 0.8 * e).clamp(0.0, 1.0))),
+                );
+            } else {
+                self.grid_turn = None;
+                let sheet = self.render_grid_page(self.grid_page, layout.per_page, pins, pal, theme, cx);
+                grid = grid.child(sheet);
             }
         }
         // the dots at the grid's right edge, in the padding: one for each page
@@ -495,9 +541,7 @@ impl StartView {
                         .child(div().size(px(6.)).rounded_full().bg(if on { text } else { secondary.opacity(0.45) }))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this.live() {
-                                this.grid_page = p;
-                                this.spot = page::spot_after_turn(this.spot);
-                                cx.notify();
+                                this.turn_grid_page(p, cx);
                             }
                         })),
                 );

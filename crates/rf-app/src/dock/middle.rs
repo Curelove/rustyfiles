@@ -1532,6 +1532,13 @@ impl MiddleIsland {
             cx.notify();
             return;
         }
+        // Curelove patch: shortcuts (`.lnk`/`.url`) and executables (`.exe`) dropped onto the middle dock pin directly to the dock
+        // instead of trying to open a `.lnk` binary inside whichever app icon sat under the cursor.
+        if !files.is_empty() && files.iter().all(|p| Self::is_pinnable_shortcut_or_exe(p)) {
+            self.pin_dropped_files(files, cx);
+            cx.notify();
+            return;
+        }
         let Some(DockItem::App(app)) = self.items.get(ix).cloned() else { return };
         let launch = app.launch.clone().or_else(|| {
             let exe = app.windows.first().and_then(|&w| rf_win::dock::launch::program_of_window(w))?;
@@ -1544,6 +1551,42 @@ impl MiddleIsland {
                 log::warn!("dock: {name} could not open the dropped files: {e:#}");
             }
         });
+        cx.notify();
+    }
+
+    fn is_pinnable_shortcut_or_exe(path: &std::path::Path) -> bool {
+        !path.is_dir()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("lnk") || e.eq_ignore_ascii_case("url") || e.eq_ignore_ascii_case("exe"))
+    }
+
+    fn pin_dropped_files(&mut self, files: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+        for path in files {
+            let is_dir = path.is_dir();
+            if is_dir || Self::is_pinnable_shortcut_or_exe(&path) {
+                let name = path
+                    .file_stem()
+                    .or_else(|| path.file_name())
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if !name.is_empty() {
+                    super::own_pins::pin_desktop_path(path, is_dir, name, cx);
+                }
+            }
+        }
+    }
+
+    fn bar_files_dropped(&mut self, files: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.drag_over) {
+            self.pointer_left(cx);
+        }
+        self.drag_raise = None;
+        if files.is_empty() {
+            return;
+        }
+        self.pin_dropped_files(files, cx);
         cx.notify();
     }
 
@@ -2932,6 +2975,7 @@ impl Render for MiddleIsland {
                         let x = (f32::from(p) - host::insets_on(mon, Kind::Middle, cx).margins[margin]) / k - (compact_shift + prefix_base);
                         me.pointer_moved(x, strength, false, cx);
                     }))
+                    .on_drop(cx.listener(|me, paths: &ExternalPaths, _, cx| me.bar_files_dropped(paths.paths().to_vec(), cx)))
                     .children(leading)
                     .children(cells),
             )

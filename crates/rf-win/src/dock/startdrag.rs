@@ -216,6 +216,30 @@ pub fn where_in_folder(panel: (f32, f32), card: (f32, f32, f32, f32), grid: Opti
     if in_card { Where::Panel } else { Where::Outside }
 }
 
+/// Like [`where_in_folder`], while also recognising the dock's middle and left islands in screen device px so an app dragged straight
+/// from an open Start folder onto the dock can be pinned directly without first taking it out of its folder.
+pub fn where_in_folder_with_dock(
+    panel: (f32, f32),
+    screen: (i32, i32),
+    card: (f32, f32, f32, f32),
+    grid: Option<Grid>,
+    island: Option<Rect>,
+    left: Option<Rect>,
+) -> Where {
+    match where_in_folder(panel, card, grid) {
+        Where::Outside => {
+            if island.is_some_and(|r| r.contains(screen.0, screen.1)) {
+                Where::Island
+            } else if left.is_some_and(|r| r.contains(screen.0, screen.1)) {
+                Where::LeftIsland
+            } else {
+                Where::Outside
+            }
+        }
+        inside => inside,
+    }
+}
+
 /// What letting go does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Drop {
@@ -244,7 +268,9 @@ pub fn drop_for(item: Item, at: Where, from: Option<usize>, system_ok: bool) -> 
         (Item::Pinned | Item::Folder, Where::Grid(slot)) => if from == Some(slot) { Drop::Nothing } else { Drop::Reorder { to: slot } },
         (Item::FolderApp, Where::Grid(slot)) => if from == Some(slot) { Drop::Nothing } else { Drop::Reorder { to: slot } },
         (Item::FolderApp, Where::Panel) => Drop::Nothing,
-        (Item::FolderApp, Where::Island | Where::LeftIsland | Where::Outside) => Drop::TakeOutOfFolder,
+        (Item::FolderApp, Where::Island) => Drop::PinToDock,
+        (Item::FolderApp, Where::LeftIsland) => Drop::PinToLeft,
+        (Item::FolderApp, Where::Outside) => Drop::TakeOutOfFolder,
         (Item::Folder, Where::Island | Where::LeftIsland | Where::Outside) => Drop::NotAllowed,
         (Item::Listed, Where::Grid(_)) | (_, Where::Panel) => Drop::Nothing,
         (_, Where::Island) => Drop::PinToDock,
@@ -1146,6 +1172,14 @@ mod folder_tests {
         // outside the card: taken out of the folder
         assert_eq!(where_in_folder((20.0, 20.0), card, Some(grid)), Where::Outside);
         assert_eq!(drop_for(Item::FolderApp, Where::Outside, Some(0), true), Drop::TakeOutOfFolder);
+        // dragged straight from an open folder onto the dock islands: pins directly to the dock
+        let island = Some(Rect::new(500, 1360, 1600, 1440));
+        let left = Some(Rect::new(300, 1360, 480, 1440));
+        assert_eq!(where_in_folder_with_dock((20.0, 800.0), (1000, 1400), card, Some(grid), island, left), Where::Island);
+        assert_eq!(where_in_folder_with_dock((20.0, 800.0), (360, 1400), card, Some(grid), island, left), Where::LeftIsland);
+        assert_eq!(where_in_folder_with_dock((20.0, 20.0), (600, 400), card, Some(grid), island, left), Where::Outside);
+        assert_eq!(drop_for(Item::FolderApp, Where::Island, Some(0), true), Drop::PinToDock);
+        assert_eq!(drop_for(Item::FolderApp, Where::LeftIsland, Some(0), true), Drop::PinToLeft);
     }
 }
 

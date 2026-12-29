@@ -400,7 +400,7 @@ pub struct WheelPager {
 /// How far (in device-independent px of scrolling) the wheel is rolled before a page turns.
 pub const WHEEL_TURN: f32 = 36.0;
 /// After a page turned, the wheel is ignored for this long (the tail of the same notch, a touchpad's coasting).
-pub const WHEEL_QUIET_MS: u64 = 320;
+pub const WHEEL_QUIET_MS: u64 = 220;
 
 impl WheelPager {
     /// One wheel event: `dy` is the scroll distance (positive: the wheel rolled away from the user, the way Windows reports it, which

@@ -247,8 +247,10 @@ pub struct StartView {
     /// The keyboard cursor on the home page (a pinned tile or a recommended entry) and on the all-apps page (an app).
     spot: Option<Spot>,
     cursor: Option<Cursor>,
-    /// The pinned grid's page, how the home page was last fitted to the window's height, and the wheel's page turning.
+    /// The pinned grid's page, smooth vertical slide transition `(from, to, started_at)`, how the home page was last fitted to the
+    /// window's height, and the wheel's page turning.
     grid_page: usize,
+    grid_turn: Option<(usize, usize, Instant)>,
     layout: page::HomeLayout,
     /// The panel's measures at the size chosen in Settings (`dock_start_size`): read when the panel opens.
     pub(super) dims: page::Dims,
@@ -559,6 +561,7 @@ impl StartView {
             spot: None,
             cursor: None,
             grid_page: 0,
+            grid_turn: None,
             layout: page::home_layout_in(dims(cx), dims(cx).max_h, 0, page::REC_MAX),
             dims: dims(cx),
             wheel: page::WheelPager::default(),
@@ -647,6 +650,7 @@ impl StartView {
         self.spot = None;
         self.cursor = None;
         self.grid_page = 0;
+        self.grid_turn = None;
         self.wheel = page::WheelPager::default();
         self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.pending = None;
@@ -1795,7 +1799,12 @@ impl StartView {
                 let (per, shown) = (self.layout.per_page, self.rec_shown());
                 self.spot = startkeys::home_step_in(self.dims.cols, field, self.spot, mv, self.grid_page, per, self.pin_cells.len(), shown);
                 if let Some(Spot::Pin(i)) = self.spot {
-                    self.grid_page = page::page_of(i, per);
+                    let target = page::page_of(i, per);
+                    if target != self.grid_page {
+                        let from = self.grid_page;
+                        self.grid_page = target;
+                        self.grid_turn = crate::settings::animations().then(|| (from, target, Instant::now()));
+                    }
                 }
             }
             Page::All => self.move_list_cursor(mv, field),

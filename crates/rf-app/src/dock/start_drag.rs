@@ -389,13 +389,20 @@ impl StartView {
         Some(Grid { origin: (f32::from(b.origin.x), top + scroll_y), cell: (CELL_W, page::TILE_H), cols, rows: count.div_ceil(cols), first: 0, count })
     }
 
-    fn folder_where(&self, pos: Point<Pixels>) -> Where {
+    fn folder_where(&self, pos: Point<Pixels>, screen: (i32, i32), cx: &App) -> Where {
         let p = (f32::from(pos.x), f32::from(pos.y));
         let Some(c) = self.drag.folder_card.get() else {
             return Where::Panel;
         };
         let card = (f32::from(c.origin.x), f32::from(c.origin.y), f32::from(c.size.width), f32::from(c.size.height));
-        rules::where_in_folder(p, card, self.folder_grid_box(p))
+        rules::where_in_folder_with_dock(
+            p,
+            screen,
+            card,
+            self.folder_grid_box(p),
+            host::visible_glass_rect(Kind::Middle, cx),
+            host::visible_glass_rect(Kind::Left, cx),
+        )
     }
 
     /// Remembers the open folder's grid bounds for the next mouse move.
@@ -610,7 +617,8 @@ impl StartView {
     /// The held thing is at `pos` (panel window coordinates): where it is, what that means, what to show.
     fn carry_to(&mut self, pos: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         if self.drag.carry.as_ref().is_some_and(|c| matches!(c.picked, Picked::FolderApp { .. })) {
-            let at = self.folder_where(pos);
+            let screen = geo::cursor().unwrap_or((i32::MIN, i32::MIN));
+            let at = self.folder_where(pos, screen, cx);
             let Some(c) = self.drag.carry.as_mut() else { return };
             c.pos = pos;
             c.last_event = Instant::now();
@@ -625,6 +633,11 @@ impl StartView {
                 make_room(c, over, cols);
             }
             c.outside = at == Where::Outside;
+            crate::dock::drop_hint::show(
+                crate::dock::drop_hint::hint(true, at == Where::Island),
+                crate::dock::drop_hint::hint(true, at == Where::LeftIsland),
+                cx,
+            );
             cx.notify();
             return;
         }
@@ -741,10 +754,18 @@ impl StartView {
         // (the release ends a drag: it is not a click on whatever lies under it)
         self.drag.click.drag_ended();
         if let Picked::FolderApp { app, folder_tile, slot } = c.picked {
-            let at = self.folder_where(ev.position);
+            let at = self.folder_where(ev.position, screen, cx);
             match rules::drop_for(Item::FolderApp, at, Some(slot), false) {
                 rules::Drop::Reorder { to } => self.commit_folder_reorder(folder_tile, slot, to, cx),
                 rules::Drop::TakeOutOfFolder => self.take_out_of_folder(&app, cx),
+                rules::Drop::PinToDock => {
+                    crate::dock::own_pins::pin_start_app(app, cx);
+                    self.finish(cx);
+                }
+                rules::Drop::PinToLeft => {
+                    crate::dock::own_pins::pin_left_start_app(app, cx);
+                    self.finish(cx);
+                }
                 _ => {}
             }
             cx.notify();
