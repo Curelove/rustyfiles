@@ -272,6 +272,14 @@ fn pin_matches_with(pin: &PinnedApp, group: &str, tasks: &[Task], is_mozilla: im
     {
         return false;
     }
+    // Distinct Chromium/Edge/Brave multi-profile pins (e.g. `msedge` vs `msedge.userdata.profile5`, or
+    // `chrome.jp...` vs `chrome.us...`) share the same browser executable and must never cross-match
+    // each other's windows or icons by exe fallback.
+    if (is_browser_profile_id(group) || pin.aumid.as_deref().is_some_and(is_browser_profile_id))
+        && pin.aumid.as_deref() != Some(group)
+    {
+        return false;
+    }
     if let Some(exe) = &pin.exe {
         if exe == group {
             return true;
@@ -288,6 +296,17 @@ fn pin_matches_with(pin: &PinnedApp, group: &str, tasks: &[Task], is_mozilla: im
 /// taskbar tab id with `:taskbartab` in it.
 pub fn is_web_app(aumid: &str) -> bool {
     aumid.contains("._crx_") || aumid.contains(":taskbartab")
+}
+
+/// Whether an AppUserModelID (lower case) identifies a dedicated Chromium-family browser profile
+/// (e.g. `msedge.userdata.profile5`, `chrome.userdata.profile2`, `chrome.jpdedicatedchrome`),
+/// which must stay isolated from the default browser pin and other profiles sharing the same `.exe`.
+pub fn is_browser_profile_id(aumid: &str) -> bool {
+    aumid.contains(".userdata.")
+        || aumid.starts_with("msedge.")
+        || aumid.starts_with("chrome.")
+        || aumid.starts_with("brave.")
+        || aumid.starts_with("vivaldi.")
 }
 
 /// Whether the text is a UUID in its plain hyphenated form.
@@ -1186,6 +1205,37 @@ mod tests {
         assert_eq!(pins.iter().map(|p| (p.aumid.as_deref(), p.exe.as_deref())).collect::<Vec<_>>(), [(Some(WATERFOX_SITE), None), (Some(SAME_NAME), None), (Some(OLD), None)]);
         let idle = merge_with(&pins, vec![window(1, "0123456789ABCDEF"), window(3, WATERFOX_SITE)], 0, |_| true, &|_| true);
         assert_eq!(apps(&idle).iter().map(|a| a.windows.clone()).collect::<Vec<_>>(), [vec![3], vec![], vec![], vec![1]], "only its own window, never the browser's");
+    }
+
+    #[test]
+    fn edge_multi_profile_pins_keep_their_own_windows_and_icons() {
+        const EDGE: &str = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
+        let default_pin = pin("Microsoft Edge", Some(EDGE), Some("msedge"));
+        let profile5_pin = pin("个人独享Ultra - Edge", Some(EDGE), Some("msedge.userdata.profile5"));
+        let default_win = task(1, EDGE, Some("msedge"));
+        let profile5_win = task(2, EDGE, Some("msedge.userdata.profile5"));
+
+        // Only Profile 5 running: Default Edge pin must NOT steal Profile 5's window via exe fallback
+        let items = merge(&[default_pin.clone(), profile5_pin.clone()], vec![group(vec![profile5_win.clone()])], 0);
+        let a = apps(&items);
+        assert_eq!(a.len(), 2);
+        assert!(a[0].windows.is_empty(), "default Edge pin stays idle");
+        assert_eq!(a[0].key, "msedge");
+        assert_eq!(a[1].windows, vec![2], "Profile 5 pin owns its own window");
+        assert_eq!(a[1].key, "msedge.userdata.profile5");
+
+        // Only Default running: Profile 5 pin stays idle and keeps its own key
+        let items = merge(&[default_pin.clone(), profile5_pin.clone()], vec![group(vec![default_win.clone()])], 0);
+        let a = apps(&items);
+        assert_eq!(a[0].windows, vec![1]);
+        assert!(a[1].windows.is_empty());
+        assert_eq!(a[1].key, "msedge.userdata.profile5");
+
+        // Both running simultaneously: each keeps its own windows and key
+        let items = merge(&[default_pin, profile5_pin], vec![group(vec![profile5_win]), group(vec![default_win])], 0);
+        let a = apps(&items);
+        assert_eq!(a[0].windows, vec![1]);
+        assert_eq!(a[1].windows, vec![2]);
     }
 
     #[test]

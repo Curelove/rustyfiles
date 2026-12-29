@@ -218,23 +218,27 @@ pub fn wifi_steps(bars: u8) -> u8 {
     }
 }
 
-/// `IanaInterfaceType` of an adapter, to the kind of link it is: 6 Ethernet, 71 Wi-Fi, 243 / 244 mobile broadband; the rest (tunnels,
-/// virtual adapters, 131 / 53) is "something else".
+/// `IanaInterfaceType` of an adapter, to the kind of link it is: 6 Ethernet, 23 PPP / PPPoE wired broadband,
+/// 71 Wi-Fi, 243 / 244 mobile broadband; the rest (tunnels, virtual adapters, 131 / 53) is "something else".
 pub fn link_of_iana(iana: u32) -> &'static str {
     match iana {
-        6 => "ethernet",
+        6 | 23 => "ethernet",
         71 => "wifi",
         243 | 244 => "cellular",
         _ => "other",
     }
 }
 
-/// The real link in a list of connection profiles (each with whether it reaches the internet): Ethernet or Wi-Fi,
-/// never a tunnel and never one that reaches nothing. A link that reaches the internet stands first, so a tunnel on
-/// Wi-Fi is not read as the idle cable beside it. It is the link a tunnel profile stands on (issue 3891).
+/// The real link in a list of connection profiles (each with whether it reaches the internet): Ethernet (including PPPoE
+/// broadband) or Wi-Fi, never a tunnel and never one that reaches nothing. A wired link reaching the internet stands first,
+/// then Wi-Fi reaching the internet, so a tunnel on PPPoE/Ethernet is never misread as an idle or secondary Wi-Fi beside it.
 pub fn physical_at(links: &[(Link, bool)]) -> Option<usize> {
     let real = |l: &Link| matches!(l, Link::Ethernet | Link::WiFi { .. });
-    links.iter().position(|(l, internet)| *internet && real(l)).or_else(|| links.iter().position(|(l, _)| real(l)))
+    links
+        .iter()
+        .position(|(l, internet)| *internet && matches!(l, Link::Ethernet))
+        .or_else(|| links.iter().position(|(l, internet)| *internet && real(l)))
+        .or_else(|| links.iter().position(|(l, _)| real(l)))
 }
 
 // ------------------------------------------------------------------ the thread
@@ -619,11 +623,24 @@ mod tests {
     #[test]
     fn adapter_types_are_told_apart() {
         assert_eq!(link_of_iana(6), "ethernet");
+        assert_eq!(link_of_iana(23), "ethernet");
         assert_eq!(link_of_iana(71), "wifi");
         assert_eq!(link_of_iana(243), "cellular");
         assert_eq!(link_of_iana(131), "other");
         assert_eq!(link_of_iana(53), "other");
         assert_eq!(link_of_iana(0), "other");
+    }
+
+    #[test]
+    fn pppoe_broadband_takes_priority_over_wifi_under_tunnel() {
+        assert_eq!(
+            physical_at(&[
+                (Link::WiFi { name: "wlan".into(), bars: 4 }, true),
+                (Link::Ethernet, true),
+                (Link::Other, true),
+            ]),
+            Some(1)
+        );
     }
 
     #[test]
