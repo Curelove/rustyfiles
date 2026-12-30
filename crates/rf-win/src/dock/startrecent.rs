@@ -243,9 +243,28 @@ fn is_helper_shortcut_name(stem: &str) -> bool {
     if low.is_empty() {
         return true;
     }
-    ["uninstall", "卸载", "readme", "help", "帮助", "manual", "website", "官网", "license", "updater"]
-        .iter()
-        .any(|kw| low.contains(kw))
+    [
+        "uninstall",
+        "卸载",
+        "readme",
+        "help",
+        "帮助",
+        "manual",
+        "website",
+        "官网",
+        "license",
+        "updater",
+        "打开安装目录",
+        "打开 ",
+        "目录",
+        "使用说明",
+        "许可说明",
+        "rollback",
+        "verify-package",
+        "doctor",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw))
 }
 
 fn collect_recent_menu_links(dir: &Path, depth: u32, out: &mut Vec<(i64, PathBuf)>) {

@@ -470,15 +470,18 @@ impl StartView {
         let range = page::page_range(self.grid_page, layout.per_page, pins);
         let shown: Vec<usize> = range.collect();
         let mut grid = v_flex().id("pins").relative().w_full().flex_shrink_0().h(px(grid_h)).on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-            // (no page is turned under a tile that is held: its slots are those of the page it was picked up from)
-            if this.layout.pages < 2 || !this.live() || this.drag_active() {
+            if this.layout.pages < 2 || !this.live() {
                 return;
             }
             let dy = f32::from(ev.delta.pixel_delta(px(20.)).y);
             let turn = this.wheel.feed(dy, crate::dock::backdrop::now_ms());
             if turn != 0 {
-                let to = page::turned(this.grid_page, this.layout.pages, turn);
-                this.turn_grid_page(to, cx);
+                if this.held_pin().is_some() {
+                    this.drag_flip_page(turn, cx);
+                } else if !this.drag_active() {
+                    let to = page::turned(this.grid_page, this.layout.pages, turn);
+                    this.turn_grid_page(to, cx);
+                }
             }
         }));
         if pins == 0 && !self.overview {

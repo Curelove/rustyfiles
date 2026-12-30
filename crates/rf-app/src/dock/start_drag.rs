@@ -42,6 +42,10 @@ const COPY_FOLDER: &str = "rustyfiles-start-drag";
 const COPIES_KEPT: Duration = Duration::from_secs(3600);
 /// How long the pointer rests on a new place before the other tiles make room there.
 const REST: Duration = Duration::from_millis(220);
+/// How long a dragged pinned tile hovers at the grid's top/bottom edge before auto-flipping to the adjacent page.
+const EDGE_FLIP_REST: Duration = Duration::from_millis(420);
+/// Minimum cooldown between consecutive edge-hover page flips while dragging.
+const EDGE_FLIP_COOLDOWN: Duration = Duration::from_millis(650);
 /// How often a drag looks at the left button.
 const POLL: Duration = Duration::from_millis(50);
 /// The ghost of an app taken from the list.
@@ -142,6 +146,9 @@ struct Carry {
     /// The look at the left button that finds a lost pointer, and the last mouse event heard (the look is trusted only after quiet).
     lost: rules::LostPointer,
     last_event: Instant,
+    /// Pending edge-hover page flip (`-1`: previous page, `+1`: next page) and cooldown timestamp for cross-page drags.
+    edge_flip: Option<(i32, Instant)>,
+    last_flip: Option<Instant>,
 }
 
 /// Everything the drag keeps. `Default` is "no drag".
@@ -318,10 +325,16 @@ impl StartView {
         if matches!(c.picked, Picked::FolderApp { .. }) {
             return None;
         }
-        let from = rules::local_slot(c.picked.slot()?, c.first, c.count)?;
-        let over = c.over.map(|s| rules::clamped_local_slot(s, c.first, c.count));
-        let cell = *rules::cells_while_held(c.count, from, over).get(from)?;
-        Some(((cell % c.cols) as f32, (cell / c.cols) as f32))
+        let slot = c.picked.slot()?;
+        if let Some(from) = rules::local_slot(slot, c.first, c.count) {
+            let over = c.over.map(|s| rules::clamped_local_slot(s, c.first, c.count));
+            let cell = *rules::cells_while_held(c.count, from, over).get(from)?;
+            Some(((cell % c.cols) as f32, (cell / c.cols) as f32))
+        } else {
+            // Cross-page drag: highlight the hovered target cell on the destination page.
+            let local = rules::local_slot(c.over?, c.first, c.count)?;
+            Some(((local % c.cols) as f32, (local / c.cols) as f32))
+        }
     }
 
     /// The cell an app held inside an open folder would land in, in cells (issue 3990). `None` while held outside the folder's grid.
@@ -554,6 +567,8 @@ impl StartView {
             outside: false,
             lost: rules::LostPointer::default(),
             last_event: Instant::now(),
+            edge_flip: None,
+            last_flip: None,
         });
         // the app's shortcut is looked for now (a read, cached), so that the pointer can say at once whether the app may leave the panel;
         // the copy that is carried is made only when it does leave (`start_copy`), so a reorder inside the panel writes nothing
@@ -583,23 +598,69 @@ impl StartView {
         cx.notify();
     }
 
+    /// Turns the pinned grid to an adjacent page while a pinned tile or folder is being dragged,
+    /// keeping the held tile under the cursor so it can be dropped or grouped on another page.
+    pub(super) fn drag_flip_page(&mut self, dir: i32, cx: &mut Context<Self>) {
+        if dir == 0 || self.layout.pages < 2 || self.drag.handed_over {
+            return;
+        }
+        if !self.drag.carry.as_ref().is_some_and(|c| matches!(c.picked, Picked::Pin { .. } | Picked::Folder { .. })) {
+            return;
+        }
+        let target = page::turned(self.grid_page, self.layout.pages, dir);
+        if target == self.grid_page {
+            return;
+        }
+        self.grid_page = target;
+        self.grid_turn = None;
+        self.spot = page::spot_after_turn(self.spot);
+        let (first, count) = self.page_tiles();
+        let cols = self.dims.cols;
+        let duration = if crate::settings::animations() { rules::SLIDE_MS } else { 0 };
+        let cells: Vec<(f32, f32)> = (0..count).map(|j| ((j % cols) as f32, (j / cols) as f32)).collect();
+        if let Some(c) = self.drag.carry.as_mut() {
+            c.first = first;
+            c.count = count;
+            c.cols = cols;
+            c.over = None;
+            c.pending = None;
+            c.onto = None;
+            c.edge_flip = None;
+            c.last_flip = Some(Instant::now());
+            c.slides = Slides::at_rest(&cells, duration);
+        }
+        cx.notify();
+    }
+
     /// One look at the left button. False when the drag is over.
     fn poll_pointer(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(c) = self.drag.carry.as_mut() else { return false };
-        let cols = c.cols;
-        // (the release itself is heard as a mouse event and ends the drag with its drop; a button that looks up for a few looks in a row
-        // while no mouse event comes either is a lost pointer. Events that keep coming settle it: touch and pen do not set the button.)
-        let quiet = u64::try_from(c.last_event.elapsed().as_millis()).unwrap_or(u64::MAX);
-        if c.lost.look(primary_down(), quiet) {
-            self.cancel_drag(cx);
-            return false;
-        }
-        if let Some((slot, since)) = c.pending
-            && since.elapsed() >= REST
+        let mut flip_dir = 0;
         {
-            c.pending = None;
-            make_room(c, Some(slot), cols);
-            cx.notify();
+            let Some(c) = self.drag.carry.as_mut() else { return false };
+            let cols = c.cols;
+            // (the release itself is heard as a mouse event and ends the drag with its drop; a button that looks up for a few looks in a row
+            // while no mouse event comes either is a lost pointer. Events that keep coming settle it: touch and pen do not set the button.)
+            let quiet = u64::try_from(c.last_event.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if c.lost.look(primary_down(), quiet) {
+                self.cancel_drag(cx);
+                return false;
+            }
+            if let Some((slot, since)) = c.pending
+                && since.elapsed() >= REST
+            {
+                c.pending = None;
+                make_room(c, Some(slot), cols);
+                cx.notify();
+            }
+            if let Some((dir, since)) = c.edge_flip
+                && since.elapsed() >= EDGE_FLIP_REST
+                && c.last_flip.is_none_or(|t| t.elapsed() >= EDGE_FLIP_COOLDOWN)
+            {
+                flip_dir = dir;
+            }
+        }
+        if flip_dir != 0 {
+            self.drag_flip_page(flip_dir, cx);
         }
         true
     }
@@ -608,10 +669,14 @@ impl StartView {
     pub(super) fn onto_cell(&self) -> Option<(f32, f32)> {
         let c = self.drag.carry.as_ref()?;
         let onto = rules::local_slot(c.onto?, c.first, c.count)?;
-        let from = rules::local_slot(c.picked.slot()?, c.first, c.count)?;
-        let hole = c.over.map(|s| rules::clamped_local_slot(s, c.first, c.count));
-        let cell = *rules::cells_while_held(c.count, from, hole).get(onto)?;
-        Some(((cell % self.dims.cols) as f32, (cell / self.dims.cols) as f32))
+        if let Some(from) = rules::local_slot(c.picked.slot()?, c.first, c.count) {
+            let hole = c.over.map(|s| rules::clamped_local_slot(s, c.first, c.count));
+            let cell = *rules::cells_while_held(c.count, from, hole).get(onto)?;
+            Some(((cell % self.dims.cols) as f32, (cell / self.dims.cols) as f32))
+        } else {
+            // Cross-page drag: tiles on the destination page remain in their grid cells.
+            Some(((onto % self.dims.cols) as f32, (onto / self.dims.cols) as f32))
+        }
     }
 
     /// The held thing is at `pos` (panel window coordinates): where it is, what that means, what to show.
@@ -644,6 +709,8 @@ impl StartView {
         let scene = self.drag_scene(window, cx);
         let screen = geo::cursor().unwrap_or((i32::MIN, i32::MIN));
         let cols = self.dims.cols;
+        let pages = self.layout.pages;
+        let cur_page = self.grid_page;
         let Some(c) = self.drag.carry.as_mut() else { return };
         c.pos = pos;
         c.last_event = Instant::now();
@@ -659,13 +726,43 @@ impl StartView {
             _ => None,
         };
         let middle = scene.grid.and_then(|g| g.middle_at((f32::from(pos.x), f32::from(pos.y))));
-        c.onto = match (item, middle, c.picked.slot().and_then(|s| rules::local_slot(s, c.first, c.count))) {
-            (Item::Pinned, Some(cell), Some(from)) => {
-                let hole = c.over.map(|s| rules::clamped_local_slot(s, c.first, c.count));
-                cell.checked_sub(c.first).and_then(|cell| rules::tile_in_cell(c.count, from, hole, cell)).map(|t| c.first + t)
+        c.onto = match (item, middle, c.picked.slot()) {
+            (Item::Pinned, Some(cell), Some(slot)) => {
+                if let Some(from) = rules::local_slot(slot, c.first, c.count) {
+                    let hole = c.over.map(|s| rules::clamped_local_slot(s, c.first, c.count));
+                    cell.checked_sub(c.first).and_then(|cell| rules::tile_in_cell(c.count, from, hole, cell)).map(|t| c.first + t)
+                } else if cell != slot {
+                    // Cross-page drag: destination page tiles have not shifted, so `cell` is directly the target tile.
+                    Some(cell)
+                } else {
+                    None
+                }
             }
             _ => None,
         };
+        // Edge-hover auto-paging when holding a pinned tile or folder near the top/bottom edge of a multi-page grid.
+        let want_flip = if matches!(item, Item::Pinned | Item::Folder) && pages > 1 {
+            scene.grid.and_then(|g| {
+                let (px_x, px_y) = (f32::from(pos.x), f32::from(pos.y));
+                let in_x = px_x >= 0.0 && px_x <= scene.viewport.0;
+                let top = g.origin.1;
+                let bottom = g.origin.1 + g.cell.1 * g.rows as f32;
+                if in_x && cur_page > 0 && px_y >= top - 48.0 && px_y <= top + 34.0 {
+                    Some(-1)
+                } else if in_x && cur_page + 1 < pages && px_y >= bottom - 34.0 && px_y <= bottom + 36.0 {
+                    Some(1)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        match want_flip {
+            Some(dir) if c.edge_flip.map(|(d, _)| d) != Some(dir) => c.edge_flip = Some((dir, Instant::now())),
+            None => c.edge_flip = None,
+            _ => {}
+        }
         if c.onto.is_some() || over == c.over {
             c.pending = None;
         } else if over.is_none() {
