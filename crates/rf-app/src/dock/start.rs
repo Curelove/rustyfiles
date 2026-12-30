@@ -1217,6 +1217,9 @@ impl StartView {
             self.run_local(cx);
         }
         save_unpinned(self.pins.clone(), app.id.clone());
+        if self.recs_wanted {
+            self.read_recs_now(cx);
+        }
         cx.notify();
     }
 

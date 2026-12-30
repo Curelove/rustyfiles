@@ -15,6 +15,10 @@ use crate::toasts::{self, Ago};
 
 /// How many entries the section shows at most.
 pub const LIMIT: usize = 6;
+/// How many days a newly added Start Menu shortcut stays eligible for "Recently added".
+pub const RECENT_APP_DAYS: i64 = 14;
+/// Minimum slots preserved for recent documents when both recent apps and recent documents exist.
+pub const MIN_DOC_SLOTS: usize = 2;
 /// How many of the newest shortcuts are looked at to find that many files that still exist (a folder, a deleted file and a file on a
 /// network share are skipped).
 pub const SCAN: usize = 40;
@@ -231,6 +235,101 @@ pub fn recent_candidates(wanted: impl Fn(&Candidate) -> bool) -> Vec<Candidate> 
 /// since: the rule of Home's "Remove from recent items", whose list this is. Windows' own list is left alone.
 pub fn taken_off(c: &Candidate, removed: &[(PathBuf, i64)]) -> bool {
     removed.iter().any(|(p, at)| c.at_ms <= *at && same(&c.source, &Source::File(p.clone())))
+}
+
+/// Skips auxiliary shortcuts (uninstallers, manuals, websites) that should not clutter "Recently added".
+fn is_helper_shortcut_name(stem: &str) -> bool {
+    let low = stem.trim().to_lowercase();
+    if low.is_empty() {
+        return true;
+    }
+    ["uninstall", "卸载", "readme", "help", "帮助", "manual", "website", "官网", "license", "updater"]
+        .iter()
+        .any(|kw| low.contains(kw))
+}
+
+fn collect_recent_menu_links(dir: &Path, depth: u32, out: &mut Vec<(i64, PathBuf)>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        match entry.file_type() {
+            Ok(t) if t.is_dir() && depth > 0 => collect_recent_menu_links(&p, depth - 1, out),
+            Ok(t) if t.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) => {
+                if let Ok(md) = entry.metadata() {
+                    let m_ms = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64);
+                    let c_ms = md.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64);
+                    let at_ms = m_ms.max(c_ms);
+                    if at_ms > 0 {
+                        out.push((at_ms, p));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Turns recent Start Menu shortcuts into `Source::App` candidates by matching against installed `apps`,
+/// skipping helper/uninstaller shortcuts and apps that are already pinned in Start.
+pub fn recent_app_candidates_from_links(
+    links: &[(i64, PathBuf)],
+    apps: &[crate::apps::App],
+    now_ms: i64,
+    max_age_ms: i64,
+    is_pinned: impl Fn(&str) -> bool,
+) -> Vec<Candidate> {
+    let cutoff = now_ms.saturating_sub(max_age_ms.max(0));
+    let mut sorted: Vec<(i64, &PathBuf)> = links.iter().filter(|(t, _)| *t >= cutoff && *t <= now_ms + 3_600_000).map(|(t, p)| (*t, p)).collect();
+    sorted.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    let mut out: Vec<Candidate> = Vec::new();
+    for (at_ms, link) in sorted {
+        let Some(stem) = link.file_stem().map(|s| s.to_string_lossy().trim().to_string()) else { continue };
+        if is_helper_shortcut_name(&stem) {
+            continue;
+        }
+        let stem_low = stem.to_lowercase();
+        let Some(app) = apps.iter().find(|a| a.name.trim().to_lowercase() == stem_low) else { continue };
+        if is_pinned(&app.id) {
+            continue;
+        }
+        let source = Source::App(app.id.clone());
+        if out.iter().any(|c| same(&c.source, &source)) {
+            continue;
+        }
+        out.push(Candidate { name: app.name.clone(), source, at_ms });
+    }
+    out
+}
+
+/// Scans the user and all-users Start Menu folders for shortcuts added within [`RECENT_APP_DAYS`]
+/// and returns matching unpinned `Source::App` candidates, newest first. Blocks (disk): worker thread.
+pub fn recent_app_candidates(apps: &[crate::apps::App], now_ms: i64, is_pinned: impl Fn(&str) -> bool) -> Vec<Candidate> {
+    let mut links: Vec<(i64, PathBuf)> = Vec::new();
+    for dir in super::startdrag::start_menu_dirs() {
+        collect_recent_menu_links(&dir, 4, &mut links);
+    }
+    recent_app_candidates_from_links(&links, apps, now_ms, RECENT_APP_DAYS * 86_400_000, is_pinned)
+}
+
+/// Combines recently added unpinned apps (`When::Added`) with recent documents so newly added apps are
+/// surfaced reliably at the top of "Recommended" instead of being crowded out by recent files, while
+/// preserving at least [`MIN_DOC_SLOTS`] slots for recent documents whenever documents are available.
+pub fn choose_mixed(
+    app_candidates: Vec<Candidate>,
+    doc_candidates: Vec<Candidate>,
+    now_ms: i64,
+    limit: usize,
+    day_of: impl Fn(i64) -> i64,
+    exists: impl Fn(&Candidate) -> bool,
+) -> Vec<Pick> {
+    let docs = choose(doc_candidates, now_ms, limit, &day_of, &exists);
+    let apps = choose(app_candidates, now_ms, limit, &day_of, &exists);
+    let reserved_docs = docs.len().min(MIN_DOC_SLOTS);
+    let app_take = apps.len().min(limit.saturating_sub(reserved_docs));
+    let mut out: Vec<Pick> = apps.into_iter().take(app_take).collect();
+    let rem = limit.saturating_sub(out.len());
+    out.extend(docs.into_iter().take(rem));
+    out
 }
 
 #[cfg(test)]
@@ -489,5 +588,34 @@ mod tests {
         let there = choose(candidates, 1_000_000_000_000_000, LIMIT, |_| 0, still_there).len();
         eprintln!("recent documents: {n} candidates, {there} chosen, in {} ms", t.elapsed().as_millis());
         assert!(there <= LIMIT);
+    }
+
+    #[test]
+    fn recently_added_unpinned_apps_surface_at_top_and_skip_pinned_or_uninstallers() {
+        let installed = vec![
+            crate::apps::App { name: "AI录屏伴侣".into(), id: r"C:\Apps\AI录屏伴侣.exe".into() },
+            crate::apps::App { name: "AlreadyPinned".into(), id: r"C:\Apps\pinned.exe".into() },
+            crate::apps::App { name: "NewTool".into(), id: r"C:\Apps\newtool.exe".into() },
+            crate::apps::App { name: "OldTool".into(), id: r"C:\Apps\oldtool.exe".into() },
+        ];
+        let links = vec![
+            (NOW - 2 * 3_600_000, PathBuf::from(r"C:\Start\AlreadyPinned.lnk")),
+            (NOW - 5 * 3_600_000, PathBuf::from(r"C:\Start\卸载 FluxDown.lnk")),
+            (NOW - 10 * 3_600_000, PathBuf::from(r"C:\Start\个人工作台\AI录屏伴侣.lnk")),
+            (NOW - 2 * DAY, PathBuf::from(r"C:\Start\NewTool.lnk")),
+            (NOW - 20 * DAY, PathBuf::from(r"C:\Start\OldTool.lnk")),
+        ];
+        let app_cands = recent_app_candidates_from_links(&links, &installed, NOW, 14 * DAY, |id| id.contains("pinned"));
+        let names: Vec<&str> = app_cands.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["AI录屏伴侣", "NewTool"]);
+
+        // Even with 6 brand-new documents opened 1 minute ago, the 2 newly added apps stay visible at the top!
+        let docs: Vec<Candidate> = (0..6).map(|i| file(&format!("doc{i}.txt"), NOW - 60_000 - i * 1_000)).collect();
+        let mixed = choose_mixed(app_cands, docs, NOW, LIMIT, day_of, |_| true);
+        assert_eq!(mixed.len(), LIMIT);
+        assert_eq!(mixed[0].name, "AI录屏伴侣");
+        assert_eq!(mixed[0].when, When::Added);
+        assert_eq!(mixed[1].name, "NewTool");
+        assert_eq!(mixed[2].name, "doc0.txt");
     }
 }

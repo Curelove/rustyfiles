@@ -61,14 +61,25 @@ pub(super) fn rec_line(when: When, date: &str, w: Words) -> String {
     }
 }
 
-/// Reads the recent documents and chooses the entries: the newest first, each once, only those still there. Each comes with its date
-/// written in the user's format (for an old one). Blocks (the disk, the shell thread): a worker thread.
-/// `removed`: what the user took off the recent items (here or on Home).
-fn read_recs(removed: &[(std::path::PathBuf, i64)]) -> Vec<(Pick, String)> {
+/// Reads recently added unpinned Start Menu apps and recent documents, combining them so newly installed
+/// apps appear reliably at the top of "Recommended" alongside recent documents. Blocks: worker thread.
+fn read_recs(removed: &[(std::path::PathBuf, i64)], apps: Option<Arc<Vec<AppEntry>>>, pinned_ids: Option<Vec<String>>) -> Vec<(Pick, String)> {
     let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
-    let picks = startrecent::choose(startrecent::recent_candidates(|c| !startrecent::taken_off(c, removed)), now_ms, startrecent::LIMIT, |ms| toasts::local_day(ms.div_euclid(1000)), |c| {
-        !startrecent::taken_off(c, removed) && startrecent::still_there(c)
+    let app_list = apps.unwrap_or_else(crate::quick_search::apps);
+    let pinned: Vec<String> = pinned_ids.unwrap_or_else(|| match super::pins_path().map(|p| startpins::load_checked(&p)) {
+        Some(Loaded::Found(f)) => f.pins.into_iter().map(|p| p.id).collect(),
+        _ => Vec::new(),
     });
+    let app_cands = startrecent::recent_app_candidates(&app_list, now_ms, |id| pinned.iter().any(|p| startpins::same_id(p, id)));
+    let doc_cands = startrecent::recent_candidates(|c| !startrecent::taken_off(c, removed));
+    let picks = startrecent::choose_mixed(
+        app_cands,
+        doc_cands,
+        now_ms,
+        startrecent::LIMIT,
+        |ms| toasts::local_day(ms.div_euclid(1000)),
+        |c| !startrecent::taken_off(c, removed) && startrecent::still_there(c),
+    );
     if picks.is_empty() {
         return Vec::new();
     }
@@ -125,9 +136,11 @@ impl StartView {
     }
 
     /// Reads the entries on a worker thread and shows them when they come; what is shown until then stays.
-    fn read_recs_now(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn read_recs_now(&mut self, cx: &mut Context<Self>) {
         let removed = cx.global::<Settings>().recent_removed.clone();
-        let work = cx.background_spawn(async move { read_recs(&removed) });
+        let apps = self.apps_ready.then(|| self.apps.clone());
+        let pinned_ids = self.pins_loaded.then(|| self.pins.pins.iter().map(|p| p.id.clone()).collect());
+        let work = cx.background_spawn(async move { read_recs(&removed, apps, pinned_ids) });
         self._recs_task = Some(cx.spawn(async move |this, cx| {
             let read = work.await;
             let _ = this.update(cx, |me, cx| {
@@ -595,12 +608,14 @@ impl StartView {
                                 }
                             }))
                             .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.open_rec_menu(j, ev.position, cx)))
-                            // a press that moves is a real file drag (a file only: an app among the recommended has nothing to drop)
+                            // a press that moves drags a file out as a file, or drags a recently-added app straight to the dock
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                    if let Some(Source::File(path)) = this.recs.get(j).map(|e| e.pick.source.clone()) {
-                                        this.drag_press(drag::Picked::Rec { path }, ev.position, None, cx);
+                                    match this.recs.get(j).map(|e| (e.pick.name.clone(), e.pick.source.clone())) {
+                                        Some((_, Source::File(path))) => this.drag_press(drag::Picked::Rec { path }, ev.position, None, cx),
+                                        Some((name, Source::App(id))) => this.drag_press(drag::Picked::Listed { app: AppEntry { id, name } }, ev.position, None, cx),
+                                        None => {}
                                     }
                                 }),
                             ),
