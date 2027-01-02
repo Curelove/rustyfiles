@@ -17,6 +17,12 @@ pub const MIRROR_EVERY: u32 = 16;
 pub const SWEEP_EVERY: u32 = 20;
 /// Maximum `TICK_MS` polls to wait for Explorer's taskbar at sign-in in beside-Explorer mode (30 s, issue 4145).
 pub const EXPLORER_WAIT_MAX_POLLS: u32 = 120;
+/// Ticks (`TICK_MS` each) to let running programs finish answering a wave before collecting or verifying catch-up (1.0 s).
+pub const CATCHUP_SETTLE_TICKS: u32 = 4;
+/// How many ticks (`TICK_MS` each) one catch-up pass spreads its uncaptured candidate notifications across (8 * 250 ms = 2.0 s).
+pub const CATCHUP_BATCHES: usize = 8;
+/// Maximum number of startup catch-up passes after the initial broadcast. Pass 2 runs only when pass 1 gained at least one new icon.
+pub const MAX_CATCHUP_PASSES: u8 = 2;
 
 /// Result of waiting for Explorer's tray window before creating ours in beside-Explorer mode (issue 4145).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +78,11 @@ pub fn should_mirror_prop(name: &str) -> bool {
     matches!(name, "TaskbandHWND" | "TaskbarMonitor" | "TaskbarVisible" | "IsAutoHideEnabled" | "LastAutoHideBarStuckMonitor") || name.starts_with("TaskbarDPI_")
 }
 
+/// Whether a window of this class crashes its program when `TaskbarCreated` is sent to it directly (issue 8034).
+pub fn announcement_crashes(class: &str) -> bool {
+    class.starts_with("Loupedeck") && class.contains("MessageOnlyWindow")
+}
+
 /// Of the properties we copied onto our window (`ours`, names with their NUL), those Explorer's window no longer has: they are removed
 /// from ours, or a fact Explorer withdrew (`TaskbarVisible`) would stay on ours for good. When Explorer's list is EMPTY nothing is
 /// removed: no taskbar window has no properties, so an empty list means the enumeration failed, not that every fact went away.
@@ -82,13 +93,68 @@ pub fn props_to_remove(ours: &[Vec<u16>], explorer: &[Vec<u16>]) -> Vec<Vec<u16>
     ours.iter().filter(|o| !explorer.contains(o)).cloned().collect()
 }
 
+/// A candidate window whose process did not show up in the tray model after the initial broadcast.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CatchUpTarget {
+    pub hwnd: isize,
+    pub pid: u32,
+}
+
+/// Result of taking the one-shot initial start broadcast after the lifecycle is installed in thread-local storage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InitialBroadcast {
+    /// Whether the caller should run the initial `TaskbarCreated` broadcast now (outside any borrow of `Lifecycle`).
+    pub send: bool,
+    /// Whether our tray window was not first and had to be raised right before broadcasting.
+    pub raised: bool,
+}
+
+/// Startup catch-up action for a single tick, executed by the caller outside any borrow of `Lifecycle`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum CatchUpWork {
+    #[default]
+    None,
+    /// Snapshot uncaptured candidate windows and hand them back via [`Lifecycle::load_catchup`].
+    Collect { pass: u8 },
+    /// Send a paced `TaskbarCreated` nudge to this strided slice of candidate windows.
+    Notify { pass: u8, batch: Vec<CatchUpTarget> },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TickWork {
     /// The window was not first and was raised.
     pub raised: bool,
     pub mirrored: bool,
     /// The caller should sweep for dead owners now.
     pub sweep: bool,
+    /// Startup catch-up action for this tick, if any.
+    pub catchup: CatchUpWork,
+}
+
+#[derive(Debug, Default)]
+enum Discovery {
+    #[default]
+    Done,
+    PendingInitial,
+    WaitingCollect {
+        pass: u8,
+        ticks_left: u32,
+    },
+    AwaitingCandidates {
+        pass: u8,
+    },
+    Draining {
+        pass: u8,
+        baseline_adds: u64,
+        candidates: Vec<CatchUpTarget>,
+        num_batches: usize,
+        batch_idx: usize,
+    },
+    WaitingVerify {
+        pass: u8,
+        baseline_adds: u64,
+        ticks_left: u32,
+    },
 }
 
 pub struct Lifecycle<W: TrayWindow, B: Broadcast> {
@@ -97,30 +163,67 @@ pub struct Lifecycle<W: TrayWindow, B: Broadcast> {
     started: bool,
     ticks: u32,
     broadcast_on_start: bool,
+    discovery: Discovery,
 }
 
 impl<W: TrayWindow, B: Broadcast> Lifecycle<W, B> {
     pub fn new(window: W, broadcast: B, broadcast_on_start: bool) -> Lifecycle<W, B> {
-        Lifecycle { window, broadcast, started: false, ticks: 0, broadcast_on_start }
+        Lifecycle { window, broadcast, started: false, ticks: 0, broadcast_on_start, discovery: Discovery::Done }
     }
 
-    /// Makes the window, then (unless configured off) asks every program to add its icons again. If the window cannot be made
-    /// nothing is broadcast.
-    pub fn start(&mut self, explorer_tray: Option<isize>) -> Result<(), String> {
+    /// Creates and mirrors the window and ensures it sits first in Z-order, without broadcasting yet.
+    /// The real host calls this before installing `Lifecycle` into thread-local storage and starting the message loop, then
+    /// calls [`Self::take_initial_broadcast`] from inside the running loop so re-entrant `WM_COPYDATA` calls can always raise our
+    /// window back to #1 immediately.
+    pub fn open(&mut self, explorer_tray: Option<isize>) -> Result<(), String> {
         if self.started {
             return Ok(());
         }
         self.window.create()?;
         self.started = true;
         self.window.mirror(explorer_tray);
-        if self.broadcast_on_start {
+        let _ = self.keep_first();
+        self.discovery = if self.broadcast_on_start { Discovery::PendingInitial } else { Discovery::Done };
+        Ok(())
+    }
+
+    /// Consumes the one-shot initial start announcement (raising our window first if needed) and arms startup catch-up.
+    /// The caller sends the actual `TaskbarCreated` broadcast only after releasing any borrow of `Lifecycle`.
+    pub fn take_initial_broadcast(&mut self) -> InitialBroadcast {
+        if !self.started || !matches!(self.discovery, Discovery::PendingInitial) {
+            return InitialBroadcast::default();
+        }
+        let raised = self.keep_first();
+        self.discovery = Discovery::WaitingCollect { pass: 1, ticks_left: CATCHUP_SETTLE_TICKS };
+        InitialBroadcast { send: true, raised }
+    }
+
+    /// Makes the window, then (unless configured off) asks every program to add its icons again. If the window cannot be made
+    /// nothing is broadcast.
+    pub fn start(&mut self, explorer_tray: Option<isize>) -> Result<(), String> {
+        self.open(explorer_tray)?;
+        if self.take_initial_broadcast().send {
             self.broadcast.taskbar_created();
         }
         Ok(())
     }
 
+    /// Loads the uncaptured candidate windows collected for `pass`, together with the monotonic icon-add counter right after collection.
+    pub fn load_catchup(&mut self, pass: u8, candidates: Vec<CatchUpTarget>, baseline_adds: u64) {
+        if !self.started || !matches!(self.discovery, Discovery::AwaitingCandidates { pass: p } if p == pass) {
+            return;
+        }
+        if candidates.is_empty() {
+            self.discovery = Discovery::Done;
+            return;
+        }
+        let num_batches = candidates.len().min(CATCHUP_BATCHES).max(1);
+        self.discovery = Discovery::Draining { pass, baseline_adds, candidates, num_batches, batch_idx: 0 };
+    }
+
     /// Destroys the window first, then broadcasts. Safe to call twice and when `start` failed: then nothing happens at all.
     pub fn stop(&mut self) {
+        self.discovery = Discovery::Done;
         if !self.started {
             // (a window could still exist if `start` made it and failed afterwards; destroying it is always right)
             self.window.destroy();
@@ -151,6 +254,12 @@ impl<W: TrayWindow, B: Broadcast> Lifecycle<W, B> {
 
     /// One tick. `explorer_tray` is Explorer's tray window as the relay knows it.
     pub fn tick(&mut self, explorer_tray: Option<isize>) -> TickWork {
+        self.tick_with_adds(explorer_tray, 0)
+    }
+
+    /// One tick, with the host's monotonic count of newly added/adopted icons so startup catch-up can decide whether a second pass
+    /// is warranted.
+    pub fn tick_with_adds(&mut self, explorer_tray: Option<isize>, adds_now: u64) -> TickWork {
         if !self.started {
             return TickWork::default();
         }
@@ -161,7 +270,57 @@ impl<W: TrayWindow, B: Broadcast> Lifecycle<W, B> {
             work.mirrored = true;
         }
         work.sweep = self.ticks.is_multiple_of(SWEEP_EVERY);
+        work.catchup = self.advance_discovery(adds_now);
         work
+    }
+
+    fn advance_discovery(&mut self, adds_now: u64) -> CatchUpWork {
+        match &mut self.discovery {
+            Discovery::Done | Discovery::PendingInitial | Discovery::AwaitingCandidates { .. } => CatchUpWork::None,
+            Discovery::WaitingCollect { pass, ticks_left } => {
+                if *ticks_left > 1 {
+                    *ticks_left -= 1;
+                    CatchUpWork::None
+                } else {
+                    let pass = *pass;
+                    self.discovery = Discovery::AwaitingCandidates { pass };
+                    CatchUpWork::Collect { pass }
+                }
+            }
+            Discovery::Draining { pass, baseline_adds, candidates, num_batches, batch_idx } => {
+                let pass = *pass;
+                let baseline_adds = *baseline_adds;
+                let stride = *num_batches;
+                let idx = *batch_idx;
+                let batch: Vec<CatchUpTarget> = candidates.iter().skip(idx).step_by(stride).copied().collect();
+                let next = idx + 1;
+                if next >= stride {
+                    if pass >= MAX_CATCHUP_PASSES {
+                        self.discovery = Discovery::Done;
+                    } else {
+                        self.discovery = Discovery::WaitingVerify { pass, baseline_adds, ticks_left: CATCHUP_SETTLE_TICKS };
+                    }
+                } else {
+                    *batch_idx = next;
+                }
+                CatchUpWork::Notify { pass, batch }
+            }
+            Discovery::WaitingVerify { pass, baseline_adds, ticks_left } => {
+                if *ticks_left > 1 {
+                    *ticks_left -= 1;
+                    CatchUpWork::None
+                } else {
+                    let next_pass = *pass + 1;
+                    if adds_now > *baseline_adds && next_pass <= MAX_CATCHUP_PASSES {
+                        self.discovery = Discovery::AwaitingCandidates { pass: next_pass };
+                        CatchUpWork::Collect { pass: next_pass }
+                    } else {
+                        self.discovery = Discovery::Done;
+                        CatchUpWork::None
+                    }
+                }
+            }
+        }
     }
 
     /// Puts ours back in front of Explorer's when it is not the first `Shell_TrayWnd`; says whether it had to. Asked by the tick and
@@ -466,5 +625,143 @@ mod tests {
         assert_eq!(res, ExplorerWait::TimedOut);
         assert_eq!(sleeps, 4);
         assert_eq!(polls, 5, "one final check after the last wait");
+    }
+
+    #[test]
+    fn only_logitechs_message_only_windows_miss_the_announcement() {
+        assert!(announcement_crashes("LoupedeckDeviceManagementNotificationsMessageOnlyWindow_925066778"));
+        assert!(announcement_crashes("LoupedeckNativeSystemEventsNotificationsMessageOnlyWindow_165453551"));
+        for class in ["NotificationIconWindowClass", "Electron_NotifyIconHostWindow", "OleMainThreadWndClass", ""] {
+            assert!(!announcement_crashes(class), "{class}");
+        }
+    }
+
+    #[test]
+    fn open_does_not_broadcast_and_take_initial_broadcast_fires_once_with_raise() {
+        let log = new_log();
+        let (mut l, w) = make(&log, true);
+        assert_eq!(l.take_initial_broadcast(), InitialBroadcast::default(), "nothing before open");
+        l.open(Some(5)).unwrap();
+        assert_eq!(*log.lock(), vec!["window created", "window mirrored Some(5)"]);
+        // if Explorer grabbed #1 before TIMER_START fires, take_initial_broadcast raises ours before sending
+        w.set_first(false);
+        assert_eq!(l.take_initial_broadcast(), InitialBroadcast { send: true, raised: true });
+        assert_eq!(*log.lock(), vec!["window created", "window mirrored Some(5)", "window raised"]);
+        assert_eq!(l.take_initial_broadcast(), InitialBroadcast::default(), "only once");
+    }
+
+    #[test]
+    fn catchup_settles_drains_strided_and_stops_when_pass_1_adds_nothing() {
+        let log = new_log();
+        let (mut l, w) = make(&log, true);
+        l.open(Some(5)).unwrap();
+        assert!(l.take_initial_broadcast().send);
+        // 3 settle ticks return None, 4th returns Collect { pass: 1 }
+        for _ in 0..(CATCHUP_SETTLE_TICKS - 1) {
+            assert_eq!(l.tick_with_adds(None, 29).catchup, CatchUpWork::None);
+        }
+        assert_eq!(l.tick_with_adds(None, 29).catchup, CatchUpWork::Collect { pass: 1 });
+
+        let candidates: Vec<CatchUpTarget> = (0..10).map(|i| CatchUpTarget { hwnd: 0x1000 + i, pid: 100 + i as u32 }).collect();
+        l.load_catchup(1, candidates.clone(), 29);
+
+        let mut seen = Vec::new();
+        for b in 0..CATCHUP_BATCHES {
+            // verify keep_first() runs on every catch-up tick before notifying the batch
+            w.set_first(false);
+            let work = l.tick_with_adds(None, 29);
+            assert!(work.raised, "batch {b} must raise window before notify");
+            match work.catchup {
+                CatchUpWork::Notify { pass: 1, batch } => {
+                    if b == 0 {
+                        // strided: index 0 and index 8 (not consecutive 0 and 1)
+                        assert_eq!(batch, vec![candidates[0], candidates[8]]);
+                    }
+                    seen.extend(batch);
+                }
+                other => panic!("expected Notify pass 1 for batch {b}, got {other:?}"),
+            }
+        }
+        assert_eq!(seen.len(), candidates.len(), "every candidate visited exactly once");
+        for c in &candidates {
+            assert!(seen.contains(c));
+        }
+
+        // after 4 verify ticks with no new icons (still 29), discovery stops at Done
+        for _ in 0..(CATCHUP_SETTLE_TICKS + 4) {
+            assert_eq!(l.tick_with_adds(None, 29).catchup, CatchUpWork::None);
+        }
+    }
+
+    #[test]
+    fn catchup_runs_pass_2_when_pass_1_gains_icons_and_caps_at_max_passes() {
+        let log = new_log();
+        let (mut l, _w) = make(&log, true);
+        l.open(None).unwrap();
+        assert!(l.take_initial_broadcast().send);
+        for _ in 0..(CATCHUP_SETTLE_TICKS - 1) {
+            assert_eq!(l.tick_with_adds(None, 10).catchup, CatchUpWork::None);
+        }
+        assert_eq!(l.tick_with_adds(None, 10).catchup, CatchUpWork::Collect { pass: 1 });
+
+        // small candidate list (< CATCHUP_BATCHES) drains in 1-per-tick batches
+        let pass1 = vec![CatchUpTarget { hwnd: 1, pid: 10 }, CatchUpTarget { hwnd: 2, pid: 20 }];
+        l.load_catchup(1, pass1.clone(), 10);
+        assert_eq!(l.tick_with_adds(None, 10).catchup, CatchUpWork::Notify { pass: 1, batch: vec![pass1[0]] });
+        assert_eq!(l.tick_with_adds(None, 11).catchup, CatchUpWork::Notify { pass: 1, batch: vec![pass1[1]] });
+
+        // settle verify ticks: adds_now grew from 10 to 12 -> triggers Collect { pass: 2 }
+        for _ in 0..(CATCHUP_SETTLE_TICKS - 1) {
+            assert_eq!(l.tick_with_adds(None, 12).catchup, CatchUpWork::None);
+        }
+        assert_eq!(l.tick_with_adds(None, 12).catchup, CatchUpWork::Collect { pass: 2 });
+
+        let pass2 = vec![CatchUpTarget { hwnd: 3, pid: 30 }];
+        l.load_catchup(2, pass2.clone(), 12);
+        assert_eq!(l.tick_with_adds(None, 12).catchup, CatchUpWork::Notify { pass: 2, batch: pass2 });
+        // even if pass 2 gained icons, hard cap MAX_CATCHUP_PASSES = 2 stops immediately
+        for _ in 0..(CATCHUP_SETTLE_TICKS + 4) {
+            assert_eq!(l.tick_with_adds(None, 99).catchup, CatchUpWork::None);
+        }
+    }
+
+    #[test]
+    fn stop_mid_catchup_cancels_remaining_batches_and_preserves_order() {
+        let log = new_log();
+        let (mut l, _w) = make(&log, true);
+        l.open(None).unwrap();
+        assert!(l.take_initial_broadcast().send);
+        for _ in 0..CATCHUP_SETTLE_TICKS {
+            let _ = l.tick_with_adds(None, 0);
+        }
+        l.load_catchup(1, vec![CatchUpTarget { hwnd: 1, pid: 10 }, CatchUpTarget { hwnd: 2, pid: 20 }], 0);
+        log.lock().clear();
+        l.stop();
+        assert_eq!(*log.lock(), vec!["window destroyed", "broadcast TaskbarCreated"]);
+        assert_eq!(l.tick_with_adds(None, 0), TickWork::default());
+    }
+
+    #[test]
+    fn empty_candidates_and_disabled_start_broadcast_never_run_catchup() {
+        let log = new_log();
+        let (mut l, _w) = make(&log, false);
+        l.open(None).unwrap();
+        assert_eq!(l.take_initial_broadcast(), InitialBroadcast::default());
+        for _ in 0..10 {
+            assert_eq!(l.tick_with_adds(None, 5).catchup, CatchUpWork::None);
+        }
+
+        let log2 = new_log();
+        let (mut l2, _w2) = make(&log2, true);
+        l2.open(None).unwrap();
+        assert!(l2.take_initial_broadcast().send);
+        for _ in 0..(CATCHUP_SETTLE_TICKS - 1) {
+            assert_eq!(l2.tick_with_adds(None, 5).catchup, CatchUpWork::None);
+        }
+        assert_eq!(l2.tick_with_adds(None, 5).catchup, CatchUpWork::Collect { pass: 1 });
+        l2.load_catchup(1, vec![], 5);
+        for _ in 0..10 {
+            assert_eq!(l2.tick_with_adds(None, 99).catchup, CatchUpWork::None);
+        }
     }
 }

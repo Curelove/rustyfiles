@@ -25,6 +25,7 @@
 //! or name is kept, the model stays empty; the keys of the icons seen are counted so that "N icons" can be logged. The click engine
 //! and the rectangle answers are off.
 
+use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -227,6 +228,16 @@ impl Core {
 
     pub fn set_self(&self, hwnd: isize) {
         self.relay.set_self(hwnd);
+    }
+
+    /// Owner window handles of every icon currently known to this host (used by startup catch-up to skip captured icons).
+    pub fn known_hwnds(&self) -> HashSet<isize> {
+        self.shared.known_hwnds(self.cfg.log_only)
+    }
+
+    /// Monotonic count of newly added or adopted icons since this host started.
+    pub fn add_count(&self) -> u64 {
+        self.shared.add_count()
     }
 
     /// A click on one of our pictures. Always from the caller's thread; see `clicks`.

@@ -90,8 +90,8 @@ pub(crate) struct State {
     pub model: TrayModel,
     /// The rectangle (screen coordinates) the interface reports for each icon, for `Shell_NotifyIconGetRect`.
     pub rects: HashMap<IconId, Rect>,
-    /// LOG-ONLY mode: the keys of the icons seen, and nothing else about them.
-    pub seen_keys: HashSet<IconKey>,
+    /// LOG-ONLY mode: the keys of the icons seen and their owner window handles, and nothing else about them.
+    pub seen_keys: HashMap<IconKey, isize>,
     pub fallback_rect: Option<Rect>,
 }
 
@@ -108,7 +108,7 @@ impl Shared {
     pub fn new() -> (Shared, Receiver<TrayEvent>) {
         let (tx, rx) = bounded(EVENT_QUEUE);
         let s = Shared {
-            state: Mutex::new(State { model: TrayModel::new(), rects: HashMap::new(), seen_keys: HashSet::new(), fallback_rect: None }),
+            state: Mutex::new(State { model: TrayModel::new(), rects: HashMap::new(), seen_keys: HashMap::new(), fallback_rect: None }),
             generation: AtomicU64::new(0),
             beat: AtomicU64::new(0),
             counters: Counters::default(),
@@ -164,17 +164,32 @@ impl Shared {
         let mut st = self.state.lock();
         match req.message {
             Nim::Add => {
-                if st.seen_keys.contains(&key) || st.seen_keys.len() >= LIMIT {
+                if st.seen_keys.contains_key(&key) || st.seen_keys.len() >= LIMIT {
                     false
                 } else {
-                    st.seen_keys.insert(key);
+                    st.seen_keys.insert(key, req.data.hwnd_handle());
                     true
                 }
             }
-            Nim::Modify | Nim::SetVersion => st.seen_keys.contains(&key),
-            Nim::Delete => st.seen_keys.remove(&key),
+            Nim::Modify | Nim::SetVersion => st.seen_keys.contains_key(&key),
+            Nim::Delete => st.seen_keys.remove(&key).is_some(),
             Nim::SetFocus => true,
         }
+    }
+
+    /// Owner window handles of every icon currently held (including GUID-keyed and hidden ones).
+    pub(crate) fn known_hwnds(&self, log_only: bool) -> HashSet<isize> {
+        let st = self.state.lock();
+        if log_only {
+            st.seen_keys.values().copied().collect()
+        } else {
+            st.model.icons().iter().map(|i| i.hwnd_handle()).collect()
+        }
+    }
+
+    /// Monotonic count of icons newly added or adopted into the model since the host started.
+    pub(crate) fn add_count(&self) -> u64 {
+        self.counters.adds.load(Ordering::Relaxed).saturating_add(self.counters.adopted.load(Ordering::Relaxed))
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -295,5 +310,46 @@ mod tests {
         bump(&c.adds);
         bump(&c.forwarded);
         assert_eq!(c.snapshot().summary(), "adds 2, forwarded 1");
+    }
+
+    #[test]
+    fn known_hwnds_tracks_wnd_guid_hidden_and_log_only_icons() {
+        use crate::tray_wire::WireGuid;
+        use crate::tray_wire::notify::{nif, nis};
+
+        let (s, _rx) = Shared::new();
+        // regular window-keyed icon
+        s.apply(&add(0x101, 1), Prepared::default());
+        // GUID-keyed icon on another window
+        let mut guid_data = data(0x202, 2, nif::MESSAGE | nif::GUID);
+        guid_data.guid = WireGuid([7; 16]);
+        let guid_req = req(Nim::Add, guid_data);
+        s.apply(&guid_req, Prepared::default());
+        // hidden icon on a third window
+        let mut hid_data = data(0x303, 3, nif::MESSAGE | nif::STATE);
+        hid_data.state = nis::HIDDEN;
+        hid_data.state_mask = nis::HIDDEN;
+        s.apply(&req(Nim::Add, hid_data), Prepared::default());
+
+        let hwnds = s.known_hwnds(false);
+        assert!(hwnds.contains(&0x101));
+        assert!(hwnds.contains(&0x202));
+        assert!(hwnds.contains(&0x303));
+        assert_eq!(hwnds.len(), 3);
+
+        // log-only tracks owner HWNDs across add and delete (including GUID-keyed icons)
+        assert!(s.note_key(&add(0x404, 1)));
+        assert!(s.note_key(&guid_req));
+        let lo = s.known_hwnds(true);
+        assert!(lo.contains(&0x404) && lo.contains(&0x202) && lo.len() == 2);
+        assert!(s.note_key(&req(Nim::Delete, data(0x404, 1, 0))));
+        let lo_after = s.known_hwnds(true);
+        assert!(!lo_after.contains(&0x404) && lo_after.contains(&0x202) && lo_after.len() == 1);
+
+        // add_count combines adds + adopted monotonically
+        assert_eq!(s.add_count(), 0);
+        bump(&s.counters.adds);
+        bump(&s.counters.adopted);
+        assert_eq!(s.add_count(), 2);
     }
 }

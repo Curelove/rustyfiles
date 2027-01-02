@@ -27,6 +27,7 @@
 //! code of ours that could panic runs).
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
@@ -57,7 +58,10 @@ use windows::core::{BOOL, PCWSTR, PWSTR, w};
 use super::core::{Core, CoreConfig};
 use super::host::TrayHostConfig;
 use super::handshake::Handshake;
-use super::lifecycle::{EXPLORER_WAIT_MAX_POLLS, ExplorerWait, Lifecycle, TICK_MS, props_to_remove, should_mirror_prop, should_wait_for_explorer, wait_for_explorer};
+use super::lifecycle::{
+    CatchUpTarget, CatchUpWork, EXPLORER_WAIT_MAX_POLLS, ExplorerWait, Lifecycle, TICK_MS, announcement_crashes, props_to_remove, should_mirror_prop,
+    should_wait_for_explorer, wait_for_explorer,
+};
 use super::model::IconBitmap;
 use super::pixels;
 use super::relay::{MsgSender, RelayCore, TrayFinder};
@@ -71,6 +75,11 @@ use crate::tray_wire::TRAY_CLASS;
 pub const FORWARD_TIMEOUT_MS: u32 = 4000;
 
 const TIMER_TICK: usize = 1;
+const TIMER_START: usize = 2;
+/// Minimum Win32 timer delay (`USER_TIMER_MINIMUM`) so the initial start broadcast runs inside the live message loop.
+const START_BROADCAST_DELAY_MS: u32 = 10;
+const MAX_CATCHUP_ENUM: usize = 4096;
+const OWN_TRAY_CLASS: &str = "rustyfiles.Tray";
 
 fn hwnd_of(h: isize) -> HWND {
     HWND(h as *mut c_void)
@@ -162,6 +171,9 @@ impl MsgSender for Win32Sender {
             let mut result = 0usize;
             let r = SendMessageTimeoutW(h, raw.msg, WPARAM(raw.wparam), LPARAM(raw.lparam), SMTO_ABORTIFHUNG, self.timeout_ms, Some(&mut result));
             if r.0 != 0 {
+                if let Some(core) = core_rc() {
+                    keep_first_and_count(&core);
+                }
                 Outcome::Delivered(result as isize)
             } else if IsWindow(Some(h)).as_bool() {
                 Outcome::TimedOut
@@ -179,6 +191,9 @@ impl MsgSender for Win32Sender {
             }
             // A time limit of 0: the message is queued with its data copied and nothing is waited for; no answer is read.
             let _ = SendMessageTimeoutW(h, raw.msg, WPARAM(raw.wparam), LPARAM(raw.lparam), SMTO_ABORTIFHUNG, 0, None);
+            if let Some(core) = core_rc() {
+                keep_first_and_count(&core);
+            }
             if IsWindow(Some(h)).as_bool() {
                 Outcome::Posted
             } else {
@@ -249,15 +264,33 @@ impl OwnerSend for Win32Owners {
 
 // ---------------------------------------------------------------- the broadcast
 
+#[derive(Clone, Copy)]
 pub struct Win32Broadcast {
     pub taskbar_created: u32,
+}
+
+struct SelfBroadcastGuard(bool);
+
+impl SelfBroadcastGuard {
+    fn enter() -> Self {
+        Self(BROADCASTING_SELF.with(|b| b.replace(true)))
+    }
+}
+
+impl Drop for SelfBroadcastGuard {
+    fn drop(&mut self) {
+        BROADCASTING_SELF.with(|b| b.set(self.0));
+    }
 }
 
 impl Broadcast for Win32Broadcast {
     fn taskbar_created(&mut self) {
         if self.taskbar_created != 0 {
-            unsafe {
-                let _ = SendNotifyMessageW(HWND_BROADCAST, self.taskbar_created, WPARAM(0), LPARAM(0));
+            {
+                let _guard = SelfBroadcastGuard::enter();
+                unsafe {
+                    let _ = SendNotifyMessageW(HWND_BROADCAST, self.taskbar_created, WPARAM(0), LPARAM(0));
+                }
             }
             let told = tell_message_only_windows(self.taskbar_created);
             log::info!("tray host: TaskbarCreated also sent to {told} message-only windows");
@@ -265,24 +298,129 @@ impl Broadcast for Win32Broadcast {
     }
 }
 
+/// Whether `TaskbarCreated` must not be sent to window `h` by its handle, because its program crashes on it (issue 8034).
+pub(crate) fn must_not_hear_announcement(h: HWND) -> bool {
+    class_of(h).is_some_and(|c| announcement_crashes(&c))
+}
+
 /// Sends `msg` to every message-only window of another process. A broadcast reaches top-level windows only, and some programs keep
 /// their tray icon on a message-only window (NVIDIA's display container does, `NotificationIconWindowClass`): they never heard the
 /// announcement and never added their icon to the host (issue 768, 2 of 11 icons in the dock). A window that did not register the
-/// message ignores it, as it ignores the broadcast. Returns how many were sent to.
+/// message ignores it, as it ignores the broadcast; the ones that crash on it are left out ([`must_not_hear_announcement`]). Returns
+/// how many were sent to.
 fn tell_message_only_windows(msg: u32) -> usize {
     let own = std::process::id();
-    let mut told = 0;
+    let mut targets = Vec::new();
+    let mut seen = HashSet::new();
+    let mut revisits = 0usize;
     let mut after = HWND::default();
-    // (bounded: a system has some hundreds; the list cannot loop, but a cap keeps a changing list from running long)
-    for _ in 0..4096 {
+    // Collect handles before sending so a program that destroys/recreates its window on TaskbarCreated does not abort FindWindowExW mid-walk.
+    for _ in 0..MAX_CATCHUP_ENUM {
         let Ok(h) = (unsafe { FindWindowExW(Some(HWND_MESSAGE), Some(after), PCWSTR::null(), PCWSTR::null()) }) else { break };
         if h.0.is_null() {
             break;
         }
         after = h;
+        if !seen.insert(h.0 as isize) {
+            revisits += 1;
+            if revisits >= 16 {
+                break;
+            }
+            continue;
+        }
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
-        if pid != 0 && pid != own && unsafe { SendNotifyMessageW(h, msg, WPARAM(0), LPARAM(0)) }.is_ok() {
+        if pid != 0 && pid != own && !must_not_hear_announcement(h) {
+            targets.push(h);
+        }
+    }
+    let mut told = 0;
+    for h in targets {
+        if unsafe { IsWindow(Some(h)).as_bool() } && unsafe { SendNotifyMessageW(h, msg, WPARAM(0), LPARAM(0)) }.is_ok() {
+            told += 1;
+        }
+    }
+    told
+}
+
+fn scan_catchup_parent(
+    parent: Option<HWND>,
+    own_pid: u32,
+    explorer_pid: Option<u32>,
+    known: &HashSet<isize>,
+    seen: &mut HashSet<isize>,
+    out: &mut Vec<CatchUpTarget>,
+) {
+    let mut after = HWND::default();
+    let mut revisits = 0usize;
+    for _ in 0..MAX_CATCHUP_ENUM {
+        let Ok(h) = (unsafe { FindWindowExW(parent, Some(after), PCWSTR::null(), PCWSTR::null()) }) else { break };
+        if h.0.is_null() {
+            break;
+        }
+        after = h;
+        let raw = h.0 as isize;
+        if !seen.insert(raw) {
+            revisits += 1;
+            if revisits >= 16 {
+                break;
+            }
+            continue;
+        }
+        if known.contains(&raw) {
+            continue;
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+        if pid == 0 || Some(pid) == explorer_pid {
+            continue;
+        }
+        if pid == own_pid && !(parent.is_none() && class_of(h).as_deref() == Some(OWN_TRAY_CLASS)) {
+            continue;
+        }
+        if parent.is_some() && must_not_hear_announcement(h) {
+            continue;
+        }
+        out.push(CatchUpTarget { hwnd: raw, pid });
+    }
+}
+
+/// Snapshots top-level and message-only windows not yet present in `core.known_hwnds()` (excluding Explorer and our own non-tray
+/// windows) so startup catch-up can gently re-nudge apps that missed the initial broadcast storm.
+fn collect_catchup_targets(core: &Core) -> Vec<CatchUpTarget> {
+    let known = core.known_hwnds();
+    let own_pid = std::process::id();
+    let explorer_pid = core.explorer_tray().and_then(|h| Win32Owners.owner_pid(h));
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    scan_catchup_parent(None, own_pid, explorer_pid, &known, &mut seen, &mut out);
+    scan_catchup_parent(Some(HWND_MESSAGE), own_pid, explorer_pid, &known, &mut seen, &mut out);
+    out
+}
+
+/// Sends a non-blocking `TaskbarCreated` nudge to one strided batch of catch-up candidates, re-verifying liveness, PID identity, and
+/// `known_hwnds()` right before each send so already-captured icons are never disturbed.
+fn notify_catchup_batch(core: &Core, tc: u32, batch: &[CatchUpTarget]) -> usize {
+    if tc == 0 || batch.is_empty() {
+        return 0;
+    }
+    let known = core.known_hwnds();
+    let explorer_pid = core.explorer_tray().and_then(|h| Win32Owners.owner_pid(h));
+    let mut told = 0usize;
+    for t in batch {
+        if known.contains(&t.hwnd) {
+            continue;
+        }
+        let h = hwnd_of(t.hwnd);
+        if !unsafe { IsWindow(Some(h)).as_bool() } {
+            continue;
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+        if pid == 0 || pid != t.pid || Some(pid) == explorer_pid {
+            continue;
+        }
+        if unsafe { SendNotifyMessageW(h, tc, WPARAM(0), LPARAM(0)) }.is_ok() {
             told += 1;
         }
     }
@@ -711,6 +849,15 @@ thread_local! {
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
     /// Whether this tray host window is permitted to become visible (`RUSTYFILES_TRAY_VISIBLE`).
     static ALLOW_VISIBLE: Cell<bool> = const { Cell::new(false) };
+    /// True while this thread is broadcasting `TaskbarCreated` itself, so the synchronous self-echo does not invalidate the relay cache.
+    static BROADCASTING_SELF: Cell<bool> = const { Cell::new(false) };
+}
+
+fn keep_first_and_count(core: &Core) {
+    let raised = LIFE.with(|l| l.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(|life| life.keep_first()))).unwrap_or(false);
+    if raised {
+        bump(&core.shared.counters.raised);
+    }
 }
 
 /// Strips `SWP_SHOWWINDOW` from `WM_WINDOWPOSCHANGING` flags while the tray host is configured to stay hidden,
@@ -778,11 +925,12 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             let answer = core.on_copydata(dw_data, bytes, Raw { msg, wparam: wp.0, lparam: lp.0 });
             // Explorer had the request and raised its own window meanwhile: ours goes back in front BEFORE the sender gets its
             // answer, or its next call finds Explorer's window first (see `Lifecycle::keep_first`). The tick alone came too late.
-            let raised = LIFE.with(|l| l.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(|life| life.keep_first()))).unwrap_or(false);
-            if raised {
-                bump(&core.shared.counters.raised);
-            }
+            keep_first_and_count(&core);
             LRESULT(answer)
+        }
+        WM_TIMER if wp.0 == TIMER_START => {
+            start_broadcast(hwnd);
+            LRESULT(0)
         }
         WM_TIMER if wp.0 == TIMER_TICK => {
             tick();
@@ -812,12 +960,16 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         }
         WM_DESTROY => {
             unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_START);
                 let _ = KillTimer(Some(hwnd), TIMER_TICK);
                 PostQuitMessage(0);
             }
             LRESULT(0)
         }
         m if tc != 0 && m == tc => {
+            if BROADCASTING_SELF.with(Cell::get) {
+                return LRESULT(0);
+            }
             // Explorer made its taskbar: the model stays (programs add their icons again and it merges them)
             if let Some(core) = core_rc() {
                 core.on_taskbar_created();
@@ -839,7 +991,11 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }
             m => {
                 let ans = match core_rc() {
-                    Some(core) => core.on_other(Raw { msg, wparam: wp.0, lparam: lp.0 }, m),
+                    Some(core) => {
+                        let a = core.on_other(Raw { msg, wparam: wp.0, lparam: lp.0 }, m);
+                        keep_first_and_count(&core);
+                        a
+                    }
                     None => 0,
                 };
                 if msg == WM_TRAY_LOAD_IN_PROC {
@@ -911,6 +1067,22 @@ fn note_local(msg: u32) {
     }
 }
 
+fn start_broadcast(hwnd: HWND) {
+    unsafe {
+        let _ = KillTimer(Some(hwnd), TIMER_START);
+    }
+    let Some(core) = core_rc() else { return };
+    let init = LIFE.with(|l| l.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(|life| life.take_initial_broadcast()))).unwrap_or_default();
+    if init.raised {
+        bump(&core.shared.counters.raised);
+    }
+    if init.send {
+        let tc = TASKBAR_CREATED.with(Cell::get);
+        let mut b = Win32Broadcast { taskbar_created: tc };
+        b.taskbar_created();
+    }
+}
+
 fn tick() {
     let Some(core) = core_rc() else { return };
     core.shared.beat();
@@ -918,19 +1090,39 @@ fn tick() {
     // Only probe Explorer's tray window on ticks that will actually mirror it (`MIRROR_EVERY`), outside the lifecycle's cell.
     let need_explorer = LIFE.with(|l| l.try_borrow().ok().and_then(|g| g.as_ref().map(|life| life.next_tick_mirrors())).unwrap_or(false));
     let explorer = if need_explorer { core.explorer_tray() } else { None };
-    let work = LIFE.with(|l| l.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(|life| life.tick(explorer))));
-    if let Some(work) = work
-        && work.raised
-    {
-        // (how often the keeper has to put ours back in front: if Explorer fights for the first place this number grows)
-        bump(&core.shared.counters.raised);
-    }
-    if let Some(work) = work
-        && work.sweep
-    {
-        let n = core.sweep();
-        if n > 0 {
-            log::debug!("tray host: {n} icon(s) dropped, their windows are gone");
+    let adds_now = core.add_count();
+    let work = LIFE.with(|l| l.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(|life| life.tick_with_adds(explorer, adds_now))));
+    if let Some(work) = work {
+        if work.raised {
+            // (how often the keeper has to put ours back in front: if Explorer fights for the first place this number grows)
+            bump(&core.shared.counters.raised);
+        }
+        if work.sweep {
+            let n = core.sweep();
+            if n > 0 {
+                log::debug!("tray host: {n} icon(s) dropped, their windows are gone");
+            }
+        }
+        match work.catchup {
+            CatchUpWork::None => {}
+            CatchUpWork::Collect { pass } => {
+                let targets = collect_catchup_targets(&core);
+                let total = targets.len();
+                let baseline = core.add_count();
+                LIFE.with(|l| {
+                    if let Ok(mut g) = l.try_borrow_mut()
+                        && let Some(life) = g.as_mut()
+                    {
+                        life.load_catchup(pass, targets, baseline);
+                    }
+                });
+                log::info!("tray host: startup catch-up pass {pass} queued {total} candidate windows");
+            }
+            CatchUpWork::Notify { pass, batch } => {
+                let tc = TASKBAR_CREATED.with(Cell::get);
+                let told = notify_catchup_batch(&core, tc, &batch);
+                log::debug!("tray host: startup catch-up pass {pass} nudged {told} windows");
+            }
         }
     }
 }
@@ -1045,7 +1237,7 @@ fn host_thread(cfg: &TrayHostConfig, shared: Arc<Shared>, hs: &Handshake, ready:
         CORE.with(|c| *c.borrow_mut() = None);
         return;
     }
-    if let Err(e) = life.start(explorer) {
+    if let Err(e) = life.open(explorer) {
         if !ready_sent {
             let _ = ready.send(Err(e));
         } else {
@@ -1065,6 +1257,9 @@ fn host_thread(cfg: &TrayHostConfig, shared: Arc<Shared>, hs: &Handshake, ready:
     );
     unsafe {
         SetTimer(Some(hwnd_of(me)), TIMER_TICK, TICK_MS, None);
+        if !closed_meanwhile && cfg.broadcast_on_start {
+            SetTimer(Some(hwnd_of(me)), TIMER_START, START_BROADCAST_DELAY_MS, None);
+        }
     }
     if closed_meanwhile {
         // (the starter gave up while the window was being made: it is closed by our own message loop, which ends and unwinds as usual)
